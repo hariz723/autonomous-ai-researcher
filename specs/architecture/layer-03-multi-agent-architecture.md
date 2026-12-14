@@ -5,7 +5,7 @@
 **Last Updated:** 2026-12-14  
 **Related Artifacts:** [layer-01-project-foundation.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-01-project-foundation.md), [layer-02-system-architecture.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-02-system-architecture.md), [architecture.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture.md), [progress.md](file:///home/hari/projects/autonomous-ai-researcher/progress.md)
 
-> **API Verification Note:** At specification time, `crewai` is not yet installed in the local Python environment (no application code or dependencies have been created yet). All CrewAI classes, decorators, parameters, and constraints specified below are verified against the current official CrewAI documentation (`docs.crewai.com`).
+> **API Verification Note:** CrewAI (`crewai[litellm]`, `crewai-tools`) APIs (`Agent`, `Task`, `Crew`, `Process`, `LLM`, `Flow`, `FlowPersistence`, `BaseTool`, `@persist`, `@start`, `@listen`, `@router`, `or_`, `and_`) are verified against official CrewAI documentation (`docs.crewai.com`) and the installed package version during Layer 03 implementation.
 
 ---
 
@@ -83,7 +83,7 @@ flowchart TB
 
 | Component | Exact CrewAI API / Symbol | Purpose in Architecture |
 | :--- | :--- | :--- |
-| **LLM Binding** | `crewai.LLM(model="ollama/<name>", base_url=...)` | Role-specific Ollama model routing (`ADR-005`). |
+| **LLM Binding** | `crewai.LLM(model="ollama/<name>", base_url=...)` / `crewai.LLM(model="groq/<name>", api_key=...)` | Role-specific Ollama and Groq API model routing (`ADR-005`). |
 | **Agents** | `crewai.Agent(role=..., goal=..., backstory=..., tools=..., llm=..., allow_delegation=..., max_iter=..., max_retry_limit=..., max_execution_time=..., verbose=...)` | Defines each of the 11 specialized agents with hard safety bounds. |
 | **Tasks** | `crewai.Task(description=..., expected_output=..., agent=..., context=[...], async_execution=..., output_pydantic=..., guardrail=...)` | Typed task contracts, explicit DAG dependencies, parallel async tasks, and validation guardrails. |
 | **Crews** | `crewai.Crew(agents=[...], tasks=[...], process=Process.sequential \| Process.hierarchical, manager_agent=..., manager_llm=..., max_rpm=..., step_callback=..., task_callback=...)` | Crew orchestration, throttling, and SSE telemetry callbacks. |
@@ -98,7 +98,7 @@ flowchart TB
 ## 3. Specialized Agent Specifications (11 Agents)
 
 ### 3.1 Agent Execution Policy & Global Defaults
-- **Model Routing (`ADR-005`)**: Logical LLM tiers configured via env vars:
+- **Model Routing (`ADR-005`)**: Logical LLM tiers configured via env vars (`LLM_PROVIDER=ollama | groq | hybrid`), supporting local Ollama (`qwen3.5:latest`, `qwen3.5:4b`) and Groq API (`groq/llama-3.3-70b-versatile`, `groq/llama-3.1-8b-instant`) with private-document cloud guardrails:
   - `reasoning_llm` (Planner, Research Lead, Technical Analyst, Fact Checker, Reviewer)
   - `research_llm` (Web Search, Document Analysis, RAG Retrieval, Data Analyst)
   - `synthesis_llm` (Content Generator, Report Generator)

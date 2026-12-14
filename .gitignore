@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Autonomous AI Researcher runtime & frontend artifacts
+.env.*
+!.env.example
+data/uploads/
+data/crewai/
+frontend/node_modules/
+frontend/dist/

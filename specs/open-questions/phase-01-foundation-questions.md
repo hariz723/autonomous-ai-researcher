@@ -17,7 +17,7 @@ Which folder layout should Phase 1 create for backend, tests, and frontend code?
   - Same code layout as Option A, plus mirrors/organizes spec files into `.specify/` and `specs/001-project-foundation/`..`specs/010-testing-deployment/`.
 
 **Suggestion:** **Option A** (cleanest Python packaging with `uv` while keeping existing `specs/` intact).  
-**Selected:** `Pending`
+**Selected:** `Option A` (`src/` + `tests/` + `frontend/` + `docs/`)
 
 ---
 
@@ -34,7 +34,7 @@ Local check (`ollama list`) detected `qwen3.5:latest` (6.6 GB) and `qwen3.5:4b` 
   - Fastest execution and lowest RAM/VRAM footprint, slightly lower reasoning/eval accuracy.
 
 **Suggestion:** **Option A** (balances reasoning accuracy and parallel speed on local hardware).  
-**Selected:** `Pending`
+**Selected:** `Option A` (`qwen3.5:latest` + `qwen3.5:4b` + `nomic-embed-text`)
 
 ---
 
@@ -47,4 +47,4 @@ During Phase 1 verification, how should `postgres`, `redis`, and `qdrant` be ver
   - Avoids starting Docker containers yet; live readiness verified later in Phase 2.
 
 **Suggestion:** **Option A** (catches port/auth/network issues in Phase 1 before writing ORM models).  
-**Selected:** `Pending`
+**Selected:** `Option A` (Start `postgres`, `redis`, `qdrant` and verify `/api/v1/health/ready` live)

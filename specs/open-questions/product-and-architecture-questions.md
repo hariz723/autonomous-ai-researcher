@@ -13,7 +13,7 @@
   - Requires external IdP setup before local testing.
 
 **Suggestion:** **Option A**  
-**Selected:** `Pending`
+**Selected:** `Option A` (`AUTH_MODE=jwt` default with non-prod `local_single_user` toggle + Workspace Isolation)
 
 ---
 
@@ -24,7 +24,7 @@
   - Prevents single-user testing without switching accounts.
 
 **Suggestion:** **Option A**  
-**Selected:** `Pending`
+**Selected:** `Option A` (Configurable `ALLOW_SELF_APPROVAL` flag)
 
 ---
 
@@ -37,7 +37,7 @@
   - Maximum privacy, no live web research.
 
 **Suggestion:** **Option A**  
-**Selected:** `Pending`
+**Selected:** `Option A` (Keyless DuckDuckGo/SearXNG, arXiv, Wikipedia, SSRF-safe HTTP + optional keyed Tavily/Serper)
 
 ---
 
@@ -47,7 +47,7 @@
   - Richer ingestion, heavier initial Docker footprint.
 
 **Suggestion:** **Option A** (note: CSV tabular summary tool already exists in Layer 03/05; adding `.csv` text ingestion later is trivial).  
-**Selected:** `Pending`
+**Selected:** `Option A` (PDF, TXT, MD, DOCX up to 50 MB; `StorageBackend` local Docker volume; Workspace + Run-attached)
 
 ---
 
@@ -57,7 +57,7 @@
 - **Option C: Read-only in UI (no edit/delete UI)**
 
 **Suggestion:** **Option A** (prevents unverified or rejected claims from polluting institutional memory).  
-**Selected:** `Pending`
+**Selected:** `Option A` (Commit verified claims only after QA + HITL Approval; UI CRUD in Settings)
 
 ---
 
@@ -67,7 +67,7 @@
 - **Option C: Minimal `max_iterations=1` and `0.70` threshold** (faster, less thorough).
 
 **Suggestion:** **Option A**  
-**Selected:** `Pending`
+**Selected:** `Option A` (`MAX_SELF_CORRECTION_ITERATIONS=2`, `EVAL_MIN_OVERALL_SCORE=0.80`, stagnation early-exit)
 
 ---
 
@@ -77,7 +77,7 @@
 - **Option C: Pause only on final Report; rejection is always terminal**
 
 **Suggestion:** **Option A**  
-**Selected:** `Pending`
+**Selected:** `Option A` (`supervised` / `autonomous` modes; rejection supports `request_revision` up to 2 and `terminal_reject`)
 
 ---
 
@@ -86,7 +86,7 @@
 - **Option B: Markdown + JSON only in v1** (simpler dependencies, skips `weasyprint`/`python-docx`).
 
 **Suggestion:** **Option A**  
-**Selected:** `Pending`
+**Selected:** `Option A` (Markdown, JSON, PDF, DOCX; `REQUIRE_APPROVAL_FOR_EXPORT` configurable)
 
 ---
 
@@ -95,4 +95,4 @@
 - **Option B: WebSockets instead of SSE + always start containerized Ollama and Langfuse by default**
 
 **Suggestion:** **Option A** (keeps baseline startup fast and uses your already-installed host Ollama `0.40.11`).  
-**Selected:** `Pending`
+**Selected:** `Option A` (SSE live status; core Compose services; host Ollama + optional `--profile ollama` / `--profile observability`)
