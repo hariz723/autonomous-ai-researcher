@@ -1,0 +1,34 @@
+# Project Progress
+
+**Current Layer:** Layers 08–10 Specification Review (FastAPI Backend, React Frontend, Testing/Security/Deployment)  
+**Status:** Completed all 10 architecture/specification layers and canonical SDD artifacts (`specs/api-contracts.md`, `specs/technical-design.md`, `specs/security.md`, `specs/testing-strategy.md`, `specs/implementation-plan.md`). Waiting for user review, approval, and repository layout confirmation (`src/` vs `backend/` and `specs/001..010` vs `specs/architecture/layer-01..10`) before implementing Phase 1.
+
+## SDD Lifecycle & Artifact Status
+
+| Stage / Layer | Artifact / Milestone | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **Layer 01** | [specs/project-overview.md](file:///home/hari/projects/autonomous-ai-researcher/specs/project-overview.md), [specs/requirements.md](file:///home/hari/projects/autonomous-ai-researcher/specs/requirements.md), [layer-01-project-foundation.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-01-project-foundation.md) | Approved | Project overview, business/functional/NFRs, 8 workflows, roles, ACs. |
+| **Layer 02** | [specs/architecture.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture.md), `specs/decisions/ADR-001`–`ADR-008`, [layer-02-system-architecture.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-02-system-architecture.md) | Approved | System architecture, module tree, DB/Qdrant/Redis roles, ADRs. |
+| **Layer 03** | [layer-03-multi-agent-architecture.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-03-multi-agent-architecture.md) | Approved | 11 CrewAI agents, 4 Crews, Master `AutonomousResearchFlow`, Pydantic outputs, `@persist`. |
+| **Layer 04** | [specs/database-schema.md](file:///home/hari/projects/autonomous-ai-researcher/specs/database-schema.md), [layer-04-database-and-memory-design.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-04-database-and-memory-design.md) | Approved | ER diagram, PostgreSQL/Qdrant/Redis schemas, SQLAlchemy 2.0 design, CrewAI memory isolation. |
+| **Layer 05** | [layer-05-tools-and-mcp-integration.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-05-tools-and-mcp-integration.md) | Approved | 10 custom/MCP tools, `FastMCP` + CrewAI MCP adapters, SSRF/DB/Python sandbox security, prompt-injection fencing, logging. |
+| **Layer 06** | [layer-06-rag-knowledge-system.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-06-rag-knowledge-system.md) | Approved | Qdrant hybrid RRF RAG pipeline (PDF/TXT/MD/DOCX), Ollama embeddings, versioning, dedup, access control, fallbacks, eval metrics. |
+| **Layer 07** | [layer-07-self-correction-and-hitl.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-07-self-correction-and-hitl.md) | Approved | Evaluation scorecard schema, configurable thresholds, partial section regeneration, loop/stagnation guards, HITL gates, escalation & audit history. |
+| **Layer 08** | [specs/api-contracts.md](file:///home/hari/projects/autonomous-ai-researcher/specs/api-contracts.md), [specs/technical-design.md](file:///home/hari/projects/autonomous-ai-researcher/specs/technical-design.md), [layer-08-fastapi-backend.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-08-fastapi-backend.md) | Draft Ready | REST + SSE v1 contracts, JWT/RBAC, async DB UoW, Redis worker queues, RFC-7807 errors, structured logging. |
+| **Layer 09** | [layer-09-react-frontend.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-09-react-frontend.md) | Draft Ready | React + Vite + Tailwind component hierarchy, 10 pages, protected routes, Zod validation, SSE monitor, CitationDrawer, ApprovalDashboard. |
+| **Layer 10** | [specs/testing-strategy.md](file:///home/hari/projects/autonomous-ai-researcher/specs/testing-strategy.md), [specs/security.md](file:///home/hari/projects/autonomous-ai-researcher/specs/security.md), [specs/implementation-plan.md](file:///home/hari/projects/autonomous-ai-researcher/specs/implementation-plan.md), [layer-10-testing-security-and-deployment.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-10-testing-security-and-deployment.md) | Draft Ready | 9-layer testing strategy, 10-domain security hardening, Docker/Compose topology, evidence-gated Production Readiness Checklist. |
+| **Stage 6–10** | Implementation & Verification | Not Started | Zero application code generated yet; awaiting approval & Phase 1 start. |
+
+## Change Log
+
+- **2026-12-14**: Created initial `specs/project-overview.md` and `progress.md`.
+- **2026-12-14**: Completed Layer 01 specifications (`specs/project-overview.md`, `specs/requirements.md`).
+- **2026-12-14**: Completed Layer 02 System Architecture (`specs/architecture.md`, `specs/decisions/ADR-001`–`ADR-008`).
+- **2026-12-14**: Added layer-named files under `specs/architecture/`.
+- **2026-12-14**: Completed Layer 03 Multi-Agent Architecture (`specs/architecture/layer-03-multi-agent-architecture.md`).
+- **2026-12-14**: Completed Layer 04 Database and Memory Design (`specs/database-schema.md`, `specs/architecture/layer-04-database-and-memory-design.md`).
+- **2026-12-14**: Completed Layer 05 Tools and MCP Integration (`specs/architecture/layer-05-tools-and-mcp-integration.md`).
+- **2026-12-14**: Completed Layer 06 RAG Knowledge System (`specs/architecture/layer-06-rag-knowledge-system.md`).
+- **2026-12-14**: Completed Layer 07 Self-Correction and Human-in-the-Loop (`specs/architecture/layer-07-self-correction-and-hitl.md`).
+- **2026-12-14**: Completed Layers 08–10 specifications ([layer-08-fastapi-backend.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-08-fastapi-backend.md), [layer-09-react-frontend.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-09-react-frontend.md), [layer-10-testing-security-and-deployment.md](file:///home/hari/projects/autonomous-ai-researcher/specs/architecture/layer-10-testing-security-and-deployment.md)) and canonical SDD docs (`specs/api-contracts.md`, `specs/technical-design.md`, `specs/security.md`, `specs/testing-strategy.md`, `specs/implementation-plan.md`). No application code written.
+- **2026-12-14**: Created `specs/open-questions/` ([README.md](file:///home/hari/projects/autonomous-ai-researcher/specs/open-questions/README.md), [phase-01-foundation-questions.md](file:///home/hari/projects/autonomous-ai-researcher/specs/open-questions/phase-01-foundation-questions.md), [product-and-architecture-questions.md](file:///home/hari/projects/autonomous-ai-researcher/specs/open-questions/product-and-architecture-questions.md)) with explicit options and suggested defaults.
