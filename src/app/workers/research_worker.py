@@ -121,6 +121,12 @@ class ResearchWorker:
                 if checkpoint is not None:
                     initial_state = ResearchFlowState.model_validate(checkpoint.state_payload)
                 else:
+                    attached_ids = await res_repo.list_attached_document_ids(req.id)
+                    constraints = req.constraints_json or {}
+                    raw_provider = str(constraints.get("llm_provider", "default"))
+                    provider_override = (
+                        raw_provider if raw_provider in ("default", "ollama", "groq") else "default"
+                    )
                     initial_state = ResearchFlowState(
                         id=str(session_id),
                         workspace_id=str(workspace_id),
@@ -131,6 +137,11 @@ class ResearchWorker:
                         research_depth=cast(
                             Literal["standard", "deep"], req.research_depth
                         ),
+                        llm_provider_override=cast(
+                            Literal["default", "ollama", "groq"], provider_override
+                        ),
+                        has_private_docs=bool(constraints.get("has_private_docs", False)),
+                        attached_document_ids=[str(doc_id) for doc_id in attached_ids],
                         max_self_correction_iterations=(
                             self._settings.max_self_correction_iterations
                         ),

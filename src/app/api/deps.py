@@ -25,7 +25,11 @@ from app.rag.rag_service import RAGService
 from app.rag.storage import StorageBackend, build_storage_backend
 from app.services.auth_service import AuthService
 from app.services.document_service import DocumentService
-from app.services.knowledge_service import OllamaEmbeddingClient
+from app.services.hitl_service import HITLService
+from app.services.knowledge_service import KnowledgeService, OllamaEmbeddingClient
+from app.services.report_export_service import ReportExportService
+from app.services.research_service import ResearchService
+from app.services.settings_service import SettingsService
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -138,6 +142,88 @@ def get_rag_service(
         chunk_store=chunk_store,
         embedder=OllamaEmbeddingClient(settings),
         knowledge_store=knowledge_store,
+    )
+
+
+def get_knowledge_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    knowledge_store: Annotated[KnowledgeVectorStore, Depends(get_knowledge_vector_store)],
+) -> KnowledgeService:
+    """Provide KnowledgeService synchronized with PostgreSQL and Qdrant."""
+    return KnowledgeService(
+        db_session=session,
+        vector_store=knowledge_store,
+        embedder=OllamaEmbeddingClient(settings),
+    )
+
+
+def get_hitl_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    redis_coordinator: Annotated[RedisCoordinator, Depends(get_redis_coordinator)],
+    event_bus: Annotated[RunEventBus, Depends(get_event_bus)],
+    knowledge_service: Annotated[KnowledgeService, Depends(get_knowledge_service)],
+) -> HITLService:
+    """Provide HITLService for optimistic-locked plan/report approvals and rejections."""
+    return HITLService(
+        db_session=session,
+        settings=settings,
+        redis_coordinator=redis_coordinator,
+        event_bus=event_bus,
+        knowledge_service=knowledge_service,
+    )
+
+
+def get_research_service(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    redis_coordinator: Annotated[RedisCoordinator, Depends(get_redis_coordinator)],
+    event_bus: Annotated[RunEventBus, Depends(get_event_bus)],
+) -> ResearchService:
+    """Provide ResearchService for run lifecycle, timeline, and SSE streaming."""
+    redis_manager: RedisManager = request.app.state.redis
+    return ResearchService(
+        db_session=session,
+        settings=settings,
+        redis_coordinator=redis_coordinator,
+        redis_client=redis_manager.client,
+        event_bus=event_bus,
+    )
+
+
+def get_report_export_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> ReportExportService:
+    """Provide ReportExportService for retrieving and rendering Markdown/JSON/PDF/DOCX."""
+    return ReportExportService(db_session=session, settings=settings)
+
+
+def get_settings_service(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> SettingsService:
+    """Provide SettingsService for non-secret runtime views and admin threshold overrides."""
+    redis_mgr: RedisManager | None = getattr(request.app.state, "redis", None)
+    coord = (
+        RedisCoordinator(
+            redis_mgr.client,
+            status_ttl_seconds=settings.redis_status_ttl_seconds,
+            lock_ttl_seconds=settings.redis_lock_ttl_seconds,
+        )
+        if redis_mgr is not None
+        else None
+    )
+    overrides = getattr(request.app.state, "runtime_thresholds", None)
+    if overrides is None:
+        overrides = {}
+        request.app.state.runtime_thresholds = overrides
+    return SettingsService(
+        settings=settings,
+        redis_coordinator=coord,
+        app_overrides=overrides,
     )
 
 

@@ -125,6 +125,13 @@ class Settings(BaseSettings):
     reranker_mode: Literal["composite", "cross_encoder"] = "composite"
     verify_embedding_dim_on_startup: bool = False
 
+    # FastAPI Export, SSE & Rate Limiting (Layer 08)
+    require_approval_for_export: bool = True
+    sse_keepalive_seconds: int = Field(default=15, ge=5, le=60)
+    rate_limit_enabled: bool = True
+    rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=5000)
+    rate_limit_ip_requests_per_minute: int = Field(default=60, ge=5, le=2000)
+
     @field_validator("groq_api_key", "tavily_api_key", "serper_api_key", mode="before")
     @classmethod
     def _empty_secret_to_none(cls, value: object) -> object:

@@ -398,3 +398,64 @@ class ResearchRepository:
             .limit(limit)
         )
         return list(result.scalars().all())
+
+    async def list_attached_document_ids(self, request_id: uuid.UUID) -> list[uuid.UUID]:
+        result = await self._session.execute(
+            select(RequestDocument.document_id).where(RequestDocument.request_id == request_id)
+        )
+        return list(result.scalars().all())
+
+    async def list_session_timeline(
+        self, session_id: uuid.UUID
+    ) -> tuple[list[AgentExecution], list[TaskExecution], list[RunEvent]]:
+        agents_res = await self._session.execute(
+            select(AgentExecution)
+            .where(AgentExecution.session_id == session_id)
+            .order_by(AgentExecution.started_at.asc())
+        )
+        tasks_res = await self._session.execute(
+            select(TaskExecution)
+            .where(TaskExecution.session_id == session_id)
+            .order_by(TaskExecution.started_at.asc())
+        )
+        events_res = await self._session.execute(
+            select(RunEvent)
+            .where(RunEvent.session_id == session_id)
+            .order_by(RunEvent.seq.asc())
+        )
+        return (
+            list(agents_res.scalars().all()),
+            list(tasks_res.scalars().all()),
+            list(events_res.scalars().all()),
+        )
+
+    async def prepare_retry_session(
+        self,
+        session_id: uuid.UUID,
+        *,
+        workspace_id: uuid.UUID,
+    ) -> ResearchSession:
+        """Atomically transition a failed session back to queued for checkpoint retry."""
+        result = await self._session.execute(
+            update(ResearchSession)
+            .where(
+                ResearchSession.id == session_id,
+                ResearchSession.workspace_id == workspace_id,
+                ResearchSession.status == "failed",
+            )
+            .values(
+                status="queued",
+                current_stage="queued",
+                error_summary=None,
+                completed_at=None,
+                attempt_number=ResearchSession.attempt_number + 1,
+                version=ResearchSession.version + 1,
+            )
+            .returning(ResearchSession)
+        )
+        updated = result.scalar_one_or_none()
+        if updated is None:
+            raise ConflictError(
+                f"Session {session_id} can only be retried when status is 'failed'."
+            )
+        return updated

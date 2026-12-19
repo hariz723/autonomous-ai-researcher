@@ -10,10 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from qdrant_client import AsyncQdrantClient
 
 from app.api.v1 import api_v1_router
+from app.cache.coordination import RedisCoordinator
 from app.cache.redis_client import RedisManager
 from app.core.config import Settings, get_settings
-from app.core.exceptions import register_exception_handlers
+from app.core.exceptions import _problem_response, register_exception_handlers
 from app.core.logging import configure_logging
+from app.core.security import decode_access_token
 from app.core.telemetry import setup_telemetry
 from app.db.session import DatabaseManager
 from app.memory.qdrant_collections import QdrantCollectionManager
@@ -77,6 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
+    app.state.runtime_thresholds = {}
 
     app.add_middleware(
         CORSMiddleware,
@@ -85,6 +88,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def rate_limit_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if (
+            not resolved_settings.rate_limit_enabled
+            or request.method == "OPTIONS"
+            or request.url.path.startswith(f"{resolved_settings.api_v1_prefix}/health")
+        ):
+            return await call_next(request)
+
+        redis_mgr = getattr(request.app.state, "redis", None)
+        if redis_mgr is None:
+            return await call_next(request)
+
+        limit = resolved_settings.rate_limit_ip_requests_per_minute
+        client_ip = request.client.host if request.client else "unknown"
+        rl_key = f"rl:ip:{client_ip}"
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+            try:
+                claims = decode_access_token(token, resolved_settings)
+                rl_key = f"rl:user:{claims.sub}"
+                limit = resolved_settings.rate_limit_requests_per_minute
+            except Exception:
+                pass
+
+        try:
+            coord = RedisCoordinator(
+                redis_mgr.client,
+                status_ttl_seconds=resolved_settings.redis_status_ttl_seconds,
+                lock_ttl_seconds=resolved_settings.redis_lock_ttl_seconds,
+            )
+            allowed = await coord.check_rate_limit(rl_key, limit=limit, window_seconds=60)
+        except Exception as exc:
+            logger.warning("rate_limiter_unavailable", error=str(exc))
+            return await call_next(request)
+
+        if not allowed:
+            resp = _problem_response(
+                status_code=429,
+                error_code="RATE_LIMITED",
+                title="Rate Limit Exceeded",
+                detail="Too many requests. Please retry after the rate-limit window.",
+                correlation_id=getattr(request.state, "correlation_id", None),
+            )
+            resp.headers["Retry-After"] = "60"
+            return resp
+
+        return await call_next(request)
 
     @app.middleware("http")
     async def correlation_and_security_headers(
