@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     eval_min_completeness_score: float = Field(default=0.75, ge=0.0, le=1.0)
     eval_min_consistency_score: float = Field(default=0.85, ge=0.0, le=1.0)
     eval_min_overall_score: float = Field(default=0.80, ge=0.0, le=1.0)
+    eval_max_contradicted_claims: int = Field(default=0, ge=0, le=5)
+    eval_max_unverified_critical: int = Field(default=0, ge=0, le=3)
+    hitl_approval_timeout_hours: int = Field(default=72, ge=1, le=720)
+    hitl_auto_expire: bool = False
 
     # Security & Authentication
     auth_mode: Literal["jwt", "local_single_user"] = "jwt"
@@ -104,6 +108,22 @@ class Settings(BaseSettings):
     external_domain_blocklist: list[str] = Field(default_factory=list)
     python_sandbox_timeout_seconds: int = Field(default=15, ge=1, le=60)
     python_sandbox_memory_mb: int = Field(default=512, ge=64, le=2048)
+
+    # RAG Ingestion & Retrieval (Layer 06)
+    storage_backend: Literal["local"] = "local"
+    max_upload_size_mb: int = Field(default=50, ge=1, le=200)
+    max_ingest_pages: int = Field(default=1000, ge=1, le=10000)
+    embed_batch_size: int = Field(default=32, ge=1, le=256)
+    rag_chunk_size_tokens: int = Field(default=512, ge=128, le=1024)
+    rag_chunk_overlap_tokens: int = Field(default=80, ge=0, le=256)
+    rag_min_chunk_chars: int = Field(default=60, ge=20, le=200)
+    rag_max_chunks_per_doc: int = Field(default=5000, ge=100, le=20000)
+    rag_min_score: float = Field(default=0.35, ge=0.0, le=1.0)
+    rag_fallback_min_score: float = Field(default=0.20, ge=0.0, le=1.0)
+    rag_expand_neighbors: bool = True
+    max_rag_context_tokens: int = Field(default=4000, ge=256, le=32000)
+    reranker_mode: Literal["composite", "cross_encoder"] = "composite"
+    verify_embedding_dim_on_startup: bool = False
 
     @field_validator("groq_api_key", "tavily_api_key", "serper_api_key", mode="before")
     @classmethod

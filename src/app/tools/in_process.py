@@ -9,24 +9,35 @@ import uuid
 from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
-from pathlib import Path
 from typing import Any, Literal
 
 from crewai.tools import BaseTool
 from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.http import models as qdrant_models
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.cache.coordination import INGESTION_QUEUE, RedisCoordinator
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
+from app.core.exceptions import AppError
 from app.db.models.document import Document, RequestDocument
 from app.db.models.quality import ResearchReport, SourceCitation
 from app.db.models.research import ResearchRequest, ResearchSession
+from app.db.repositories.document_repo import DocumentRepository
 from app.db.repositories.quality_repo import QualityRepository
-from app.memory.qdrant_collections import KnowledgeVectorStore
+from app.memory.qdrant_collections import DocumentChunkVectorStore, KnowledgeVectorStore
 from app.orchestration.schemas import EvidenceItem, StructuredResearchReport
+from app.rag.rag_service import RAGService, SessionRetrievalContext
+from app.rag.storage import (
+    TOOL_ALLOWED_MIMES,
+    LocalVolumeStorage,
+    build_storage_key,
+    compute_sha256,
+    resolve_document_mime,
+    sanitize_upload_filename,
+    validate_document_magic_bytes,
+    validate_upload_size,
+)
 from app.services.knowledge_service import EmbeddingProvider
 from app.tools.contracts import (
     ToolExecutionError,
@@ -39,14 +50,6 @@ from app.tools.sanitizer import sanitize_untrusted_text
 SessionFactory = async_sessionmaker[AsyncSession] | Callable[[], Any]
 
 _CITATION_BRACKET_RE = re.compile(r"\[(C-[A-Za-z0-9_-]+)\]")
-_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_ALLOWED_UPLOAD_MIMES: dict[str, tuple[str, ...]] = {
-    "application/pdf": (".pdf",),
-    "text/plain": (".txt", ".log", ".csv"),
-    "text/markdown": (".md", ".markdown"),
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": (".docx",),
-}
-_MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
 
 
 def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
@@ -66,37 +69,6 @@ def _tokenize_grounding_terms(text_value: str) -> set[str]:
         for tok in re.findall(r"[a-z0-9]{3,}", text_value.lower())
         if tok not in {"the", "and", "for", "with", "that", "this", "from", "are", "was", "were"}
     }
-
-
-def _detect_mime_from_extension(filename: str) -> str | None:
-    lower = filename.lower()
-    for mime, exts in _ALLOWED_UPLOAD_MIMES.items():
-        if any(lower.endswith(ext) for ext in exts):
-            return mime
-    return None
-
-
-def _validate_file_magic(raw_bytes: bytes, mime_type: str) -> None:
-    if mime_type == "application/pdf":
-        if not raw_bytes.startswith(b"%PDF-"):
-            raise ToolExecutionError(
-                "VALIDATION_ERROR",
-                "Invalid PDF header signature (%PDF- missing).",
-            )
-    elif mime_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-        if not raw_bytes.startswith(b"PK\x03\x04"):
-            raise ToolExecutionError(
-                "VALIDATION_ERROR",
-                "Invalid DOCX container header signature (ZIP PK header missing).",
-            )
-    elif mime_type in {"text/plain", "text/markdown"}:
-        try:
-            raw_bytes[:8192].decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ToolExecutionError(
-                "VALIDATION_ERROR",
-                "Text/Markdown file is not valid UTF-8.",
-            ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +354,9 @@ class QdrantRetrievalTool(BaseTool):
         embedder: EmbeddingProvider,
         chunks_collection: str = "document_chunks",
         knowledge_collection: str = "knowledge_entries",
+        settings: Settings | None = None,
+        rag_service: RAGService | None = None,
+        session_factory: SessionFactory | None = None,
         audit_sink: list[dict[str, Any]] | None = None,
     ) -> None:
         fields = type(self).model_fields
@@ -391,7 +366,21 @@ class QdrantRetrievalTool(BaseTool):
         self._embedder = embedder
         self._chunks_collection = chunks_collection
         self._knowledge_collection = knowledge_collection
+        self._settings = settings or get_settings()
+        self._session_factory = session_factory
         self._audit_sink = audit_sink
+        self._rag_service = rag_service or RAGService(
+            settings=self._settings,
+            chunk_store=DocumentChunkVectorStore(
+                qdrant_client,
+                collection_name=chunks_collection,
+            ),
+            embedder=embedder,
+            knowledge_store=KnowledgeVectorStore(
+                qdrant_client,
+                collection_name=knowledge_collection,
+            ),
+        )
 
     async def arun(
         self,
@@ -461,106 +450,57 @@ class QdrantRetrievalTool(BaseTool):
                     citations=citations,
                 )
 
-            must_filters: list[qdrant_models.Condition] = [
-                qdrant_models.FieldCondition(
-                    key="workspace_id",
-                    match=qdrant_models.MatchValue(value=str(self._context.workspace_id)),
-                ),
-                qdrant_models.FieldCondition(
-                    key="is_latest",
-                    match=qdrant_models.MatchValue(value=True),
-                ),
-                qdrant_models.Filter(
-                    should=[
-                        qdrant_models.FieldCondition(
-                            key="visibility",
-                            match=qdrant_models.MatchValue(value="workspace"),
-                        ),
-                        qdrant_models.FieldCondition(
-                            key="owner_id",
-                            match=qdrant_models.MatchValue(value=str(self._context.user_id)),
-                        ),
-                    ]
-                ),
-            ]
             allowed_doc_ids = {str(d) for d in self._context.attached_document_ids}
-            requested_ids: list[str] = []
+            requested_uuids: list[uuid.UUID] = []
             if parsed.document_ids:
                 for raw_id in parsed.document_ids:
                     try:
-                        uid_str = str(uuid.UUID(raw_id))
+                        parsed_uuid = uuid.UUID(raw_id)
                     except ValueError as exc:
                         raise ToolExecutionError(
                             "VALIDATION_ERROR", f"Invalid document UUID: {raw_id}"
                         ) from exc
-                    if allowed_doc_ids and uid_str not in allowed_doc_ids:
+                    if allowed_doc_ids and str(parsed_uuid) not in allowed_doc_ids:
                         raise ToolExecutionError(
                             "PERMISSION_DENIED",
-                            f"Document {uid_str} is not attached to this session.",
+                            f"Document {parsed_uuid} is not attached to this session.",
                         )
-                    requested_ids.append(uid_str)
-            elif allowed_doc_ids:
-                requested_ids = sorted(allowed_doc_ids)
+                    requested_uuids.append(parsed_uuid)
+            elif self._context.attached_document_ids:
+                requested_uuids = list(self._context.attached_document_ids)
 
-            if requested_ids:
-                must_filters.append(
-                    qdrant_models.FieldCondition(
-                        key="document_id",
-                        match=qdrant_models.MatchAny(any=requested_ids),
-                    )
-                )
-
-            response = await self._qdrant.query_points(
-                collection_name=self._chunks_collection,
-                query=vector,
-                using="dense",
-                query_filter=qdrant_models.Filter(must=must_filters),
-                limit=parsed.top_k,
-                score_threshold=parsed.min_score,
-                with_payload=True,
+            retrieval_ctx = SessionRetrievalContext(
+                workspace_id=self._context.workspace_id,
+                user_id=self._context.user_id,
+                session_id=self._context.session_id,
+                attached_document_ids=tuple(requested_uuids),
+                allow_workspace_fallback=not bool(parsed.document_ids),
             )
-
-            doc_matches: list[dict[str, Any]] = []
-            doc_citations: list[dict[str, Any]] = []
-            for idx, pt in enumerate(response.points, start=1):
-                payload = dict(pt.payload or {})
-                doc_id = str(payload.get("document_id", ""))
-                chunk_text = str(payload.get("text") or payload.get("chunk_text") or "")
-                cleaned = sanitize_untrusted_text(
-                    chunk_text,
-                    is_html=False,
-                    max_chars=3000,
-                    origin=f"qdrant:document:{doc_id}",
-                )
-                cit_id = f"DOC-{idx}"
-                page_no = payload.get("page_number")
-                doc_matches.append(
-                    {
-                        "citation_id": cit_id,
-                        "document_id": doc_id,
-                        "filename": payload.get("filename", "document"),
-                        "page_number": page_no,
-                        "score": round(float(pt.score), 6),
-                        "text": cleaned.text,
-                    }
-                )
-                doc_citations.append(
-                    {
-                        "citation_id": cit_id,
-                        "source_type": "document",
-                        "source_ref": doc_id,
-                        "title": str(payload.get("filename", "Uploaded Document")),
-                        "excerpt": cleaned.text[:500],
-                        "location": f"page {page_no}" if page_no is not None else None,
-                    }
+            if self._session_factory is not None:
+                async with self._session_factory() as db:
+                    rag_resp = await self._rag_service.retrieve(
+                        ctx=retrieval_ctx,
+                        query=parsed.query,
+                        top_k=parsed.top_k,
+                        min_score=parsed.min_score,
+                        db_session=db,
+                    )
+                    await db.commit()
+            else:
+                rag_resp = await self._rag_service.retrieve(
+                    ctx=retrieval_ctx,
+                    query=parsed.query,
+                    top_k=parsed.top_k,
+                    min_score=parsed.min_score,
                 )
 
+            payload = rag_resp.to_tool_payload()
             return ToolResult(
                 ok=True,
                 tool_name=self.name,
-                data={"collection": parsed.collection, "matches": doc_matches},
+                data={"collection": parsed.collection, **payload},
                 untrusted_content=True,
-                citations=doc_citations,
+                citations=rag_resp.context.citations,
             )
 
         return await execute_with_retry_and_telemetry(
@@ -639,7 +579,8 @@ class DocumentIngestionTool(BaseTool):
         super().__init__(name=fields["name"].default, description=fields["description"].default)
         self._context = context
         self._session_factory = session_factory
-        self._storage_root = Path(settings.local_storage_dir).resolve()
+        self._settings = settings
+        self._storage = LocalVolumeStorage(settings.local_storage_dir)
         self._redis = redis_coordinator
         self._audit_sink = audit_sink
 
@@ -662,18 +603,15 @@ class DocumentIngestionTool(BaseTool):
         )
 
         async def _op() -> ToolResult:
-            import hashlib
-
-            clean_name = _SAFE_FILENAME_RE.sub("_", Path(parsed.filename).name).strip("._")
-            if not clean_name:
-                clean_name = "document.txt"
-
-            resolved_mime = parsed.mime_type or _detect_mime_from_extension(clean_name)
-            if resolved_mime not in _ALLOWED_UPLOAD_MIMES:
-                raise ToolExecutionError(
-                    "VALIDATION_ERROR",
-                    f"Unsupported MIME type '{resolved_mime}'. Allowed: PDF, TXT, MD, DOCX.",
+            clean_name = sanitize_upload_filename(parsed.filename)
+            try:
+                resolved_mime = resolve_document_mime(
+                    filename=clean_name,
+                    declared_mime=parsed.mime_type,
+                    allowed_mimes=TOOL_ALLOWED_MIMES,
                 )
+            except AppError as exc:
+                raise ToolExecutionError("VALIDATION_ERROR", exc.detail) from exc
 
             if parsed.content_base64 is not None:
                 try:
@@ -690,22 +628,24 @@ class DocumentIngestionTool(BaseTool):
                     "Provide either content_text or content_base64.",
                 )
 
-            if not raw_bytes or len(raw_bytes) > _MAX_UPLOAD_BYTES:
-                raise ToolExecutionError(
-                    "VALIDATION_ERROR",
-                    f"File size must be between 1 byte and {_MAX_UPLOAD_BYTES} bytes.",
+            try:
+                validate_upload_size(
+                    raw_bytes, max_upload_size_mb=self._settings.max_upload_size_mb
                 )
+                validate_document_magic_bytes(raw_bytes, resolved_mime)
+            except AppError as exc:
+                raise ToolExecutionError("VALIDATION_ERROR", exc.detail) from exc
 
-            _validate_file_magic(raw_bytes, resolved_mime)
-            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+            sha256_hex = compute_sha256(raw_bytes)
 
             async with self._session_factory() as db:
-                existing_stmt = select(Document).where(
-                    Document.workspace_id == self._context.workspace_id,
-                    Document.sha256_hash == sha256_hex,
-                    Document.deleted_at.is_(None),
+                repo = DocumentRepository(db)
+                existing = await repo.find_active_by_hash(
+                    workspace_id=self._context.workspace_id,
+                    sha256_hash=sha256_hex,
+                    visibility=parsed.visibility,
+                    owner_id=self._context.user_id,
                 )
-                existing = (await db.execute(existing_stmt)).scalar_one_or_none()
                 if existing is not None:
                     return ToolResult(
                         ok=True,
@@ -720,31 +660,32 @@ class DocumentIngestionTool(BaseTool):
                     )
 
                 doc_id = uuid.uuid4()
-                ws_dir = (self._storage_root / str(self._context.workspace_id)).resolve()
-                if not ws_dir.is_relative_to(self._storage_root):
-                    raise ToolExecutionError("PERMISSION_DENIED", "Invalid workspace storage path.")
-                ws_dir.mkdir(parents=True, exist_ok=True)
-                storage_rel = f"{self._context.workspace_id}/{doc_id}_{clean_name}"
-                dest = (self._storage_root / storage_rel).resolve()
-                if not dest.is_relative_to(ws_dir):
-                    raise ToolExecutionError("PERMISSION_DENIED", "Path traversal blocked.")
-                dest.write_bytes(raw_bytes)
+                storage_rel = build_storage_key(self._context.workspace_id, doc_id, clean_name)
+                try:
+                    self._storage.save_bytes(storage_rel, raw_bytes)
+                except AppError as exc:
+                    raise ToolExecutionError("PERMISSION_DENIED", exc.detail) from exc
 
-                doc = Document(
-                    id=doc_id,
-                    workspace_id=self._context.workspace_id,
-                    uploaded_by=self._context.user_id,
-                    visibility=parsed.visibility,
-                    filename=clean_name,
-                    mime_type=resolved_mime,
-                    sha256_hash=sha256_hex,
-                    storage_key=storage_rel,
-                    file_size_bytes=len(raw_bytes),
-                    status="uploaded",
-                    chunk_count=0,
-                )
-                db.add(doc)
-                await db.commit()
+                try:
+                    await repo.create_document(
+                        document_id=doc_id,
+                        workspace_id=self._context.workspace_id,
+                        uploaded_by=self._context.user_id,
+                        document_family_id=uuid.uuid4(),
+                        version_number=1,
+                        is_latest=True,
+                        visibility=parsed.visibility,
+                        filename=clean_name,
+                        mime_type=resolved_mime,
+                        sha256_hash=sha256_hex,
+                        storage_key=storage_rel,
+                        file_size_bytes=len(raw_bytes),
+                        status="uploaded",
+                    )
+                    await db.commit()
+                except Exception:
+                    self._storage.delete(storage_rel)
+                    raise
 
             enqueued = False
             if self._redis is not None:

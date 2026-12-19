@@ -1,7 +1,8 @@
 """Master CrewAI Flow coordinating all 4 Crews, self-correction bounds, and HITL gates."""
 
+import json
 from collections.abc import Callable
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import structlog
 from crewai.crews.crew_output import CrewOutput
@@ -9,24 +10,41 @@ from crewai.flow.flow import Flow, listen, or_, router, start
 from crewai.flow.persistence import FlowPersistence, persist
 from pydantic import BaseModel
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.orchestration.agents import AgentSuite, build_agent_suite
 from app.orchestration.crews import (
+    PartialRegenerationPackage,
+    TargetedEvidenceOutput,
     build_analysis_crew,
     build_knowledge_crew,
+    build_partial_regeneration_crew,
     build_planning_crew,
     build_qa_crew,
     build_research_crew,
+    build_targeted_analysis_crew,
+    build_targeted_evidence_crew,
 )
 from app.orchestration.llm_registry import LLMModelRegistry
 from app.orchestration.persistence import PostgresFlowPersistence
+from app.orchestration.qa_engine import enforce_scorecard_policy, run_deterministic_qa_checks
+from app.orchestration.revision import (
+    RevisionTriagePlan,
+    build_human_feedback_issues,
+    is_revision_stagnated,
+    merge_evidence_items,
+    merge_partial_patches,
+    triage_revision_issues,
+)
 from app.orchestration.schemas import (
     AnalysisSynthesis,
     ConsolidatedEvidenceBundle,
+    EvaluationIssue,
     EvaluationScorecard,
+    EvidenceItem,
     FactCheckReport,
     KnowledgeReconciliationResult,
     ResearchPlan,
+    ResponsibleAgentRole,
     StructuredResearchReport,
 )
 from app.orchestration.state import ResearchFlowState
@@ -59,6 +77,30 @@ class CrewExecutor(Protocol):
     async def run_qa(
         self, state: ResearchFlowState
     ) -> tuple[FactCheckReport | None, EvaluationScorecard]: ...
+
+
+@runtime_checkable
+class TargetedCrewExecutor(CrewExecutor, Protocol):
+    """Extended CrewExecutor supporting Layer 07 targeted evidence & partial regeneration."""
+
+    async def run_targeted_evidence(
+        self,
+        state: ResearchFlowState,
+        agent_role: ResponsibleAgentRole,
+        issues: list[EvaluationIssue],
+    ) -> list[EvidenceItem]: ...
+
+    async def run_targeted_analysis(
+        self,
+        state: ResearchFlowState,
+        issues: list[EvaluationIssue],
+    ) -> AnalysisSynthesis: ...
+
+    async def run_partial_regeneration(
+        self,
+        state: ResearchFlowState,
+        triage: RevisionTriagePlan,
+    ) -> PartialRegenerationPackage: ...
 
 
 class CrewAIExecutor:
@@ -225,20 +267,96 @@ class CrewAIExecutor:
         )
         return None, _extract_pydantic(result, EvaluationScorecard, "Quality Assurance Crew")
 
+    async def run_targeted_evidence(
+        self,
+        state: ResearchFlowState,
+        agent_role: ResponsibleAgentRole,
+        issues: list[EvaluationIssue],
+    ) -> list[EvidenceItem]:
+        agents = self._agents(state)
+        crew = build_targeted_evidence_crew(
+            agents,
+            target_agent_role=agent_role,
+            max_rpm=self._max_rpm(state),
+            step_callback=self._step_callback,
+            task_callback=self._task_callback,
+            verbose=self._verbose,
+        )
+        queries = [q for issue in issues for q in issue.suggested_queries]
+        result = await crew.akickoff(
+            inputs={
+                "issues_json": json.dumps([i.model_dump(mode="json") for i in issues]),
+                "suggested_queries": ", ".join(queries) or state.prompt,
+                "attached_document_ids": ", ".join(state.attached_document_ids) or "none",
+            }
+        )
+        return _extract_pydantic(result, TargetedEvidenceOutput, "Targeted Evidence Crew").items
 
-def _is_stagnated(state: ResearchFlowState, latest: EvaluationScorecard) -> bool:
-    """Detect zero meaningful score improvement alongside recurring critical/major issues."""
-    if len(state.score_history) < 2:
-        return False
-    prev_score = state.score_history[-2]
-    delta = latest.overall_score - prev_score
-    current_issue_keys = {
-        f"{issue.target_section_id}:{issue.issue_type}"
-        for issue in latest.issues
-        if issue.severity in ("critical", "major")
-    }
-    has_recurring = bool(current_issue_keys & set(state.previous_issue_keys))
-    return delta < 0.02 and has_recurring
+    async def run_targeted_analysis(
+        self,
+        state: ResearchFlowState,
+        issues: list[EvaluationIssue],
+    ) -> AnalysisSynthesis:
+        agents = self._agents(state)
+        crew = build_targeted_analysis_crew(
+            agents,
+            max_rpm=self._max_rpm(state),
+            step_callback=self._step_callback,
+            task_callback=self._task_callback,
+            verbose=self._verbose,
+        )
+        result = await crew.akickoff(
+            inputs={
+                "issues_json": json.dumps([i.model_dump(mode="json") for i in issues]),
+                "evidence_json": (
+                    state.evidence_bundle.model_dump_json() if state.evidence_bundle else "{}"
+                ),
+            }
+        )
+        return _extract_pydantic(result, AnalysisSynthesis, "Targeted Analysis Crew")
+
+    async def run_partial_regeneration(
+        self,
+        state: ResearchFlowState,
+        triage: RevisionTriagePlan,
+    ) -> PartialRegenerationPackage:
+        agents = self._agents(state)
+        crew = build_partial_regeneration_crew(
+            agents,
+            max_rpm=self._max_rpm(state),
+            step_callback=self._step_callback,
+            task_callback=self._task_callback,
+            verbose=self._verbose,
+        )
+        failing_sections = (
+            [
+                sec.model_dump(mode="json")
+                for sec in state.draft_report.sections
+                if sec.section_id in set(triage.failing_section_ids)
+            ]
+            if state.draft_report is not None
+            else []
+        )
+        result = await crew.akickoff(
+            inputs={
+                "failing_sections_json": json.dumps(failing_sections),
+                "issues_json": json.dumps(
+                    [i.model_dump(mode="json") for i in state.active_revision_issues]
+                ),
+                "locked_sections": ", ".join(triage.locked_section_ids) or "none",
+                "evidence_json": (
+                    state.evidence_bundle.model_dump_json() if state.evidence_bundle else "{}"
+                ),
+                "analysis_json": (
+                    state.analysis_synthesis.model_dump_json()
+                    if state.analysis_synthesis
+                    else "{}"
+                ),
+            }
+        )
+        return _extract_pydantic(
+            result, PartialRegenerationPackage, "Partial Regeneration Crew"
+        )
 
 
 def create_research_flow(
@@ -246,12 +364,14 @@ def create_research_flow(
     executor: CrewExecutor,
     persistence: FlowPersistence | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    settings: Settings | None = None,
 ) -> "AutonomousResearchFlow":
     """Instantiate AutonomousResearchFlow bound to a PostgreSQL or in-memory FlowPersistence."""
     return AutonomousResearchFlow(
         executor=executor,
         persistence=persistence or PostgresFlowPersistence(),
         on_event=on_event,
+        settings=settings,
     )
 
 
@@ -267,14 +387,22 @@ class AutonomousResearchFlow(Flow[ResearchFlowState]):
         executor: CrewExecutor,
         persistence: FlowPersistence | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        settings: Settings | None = None,
     ) -> None:
         super().__init__(persistence=persistence)
         self._executor = executor
         self._on_event = on_event
+        self._settings = settings or get_settings()
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         if self._on_event is not None:
             self._on_event(event_type, {"session_id": self.state.id, **payload})
+
+    def _supports_targeted_revision(self) -> bool:
+        return (
+            isinstance(self._executor, TargetedCrewExecutor)
+            and self.state.draft_report is not None
+        )
 
     @start()
     async def plan_research(self) -> str:
@@ -289,11 +417,20 @@ class AutonomousResearchFlow(Flow[ResearchFlowState]):
             return "resume_report_approved"
 
         if self.state.hitl_gate == "report_approval" and self.state.hitl_decision == "rejected":
+            if self.state.hitl_rejection_mode == "terminal_reject":
+                self.state.stage = "rejected"
+                self._emit("run_rejected", reason="terminal_reject")
+                return "terminal_rejected"
             if self.state.human_revision_iteration < self.state.max_human_revision_iterations:
                 self.state.human_revision_iteration += 1
                 self.state.hitl_gate = "none"
                 self.state.hitl_decision = "pending"
+                self.state.hitl_rejection_mode = "none"
                 self.state.stage = "self_correcting"
+                self.state.active_revision_issues = build_human_feedback_issues(
+                    feedback=self.state.hitl_feedback or "",
+                    report=self.state.draft_report,
+                )
                 self._emit("human_revision_started", iteration=self.state.human_revision_iteration)
                 return "trigger_revision"
             self.state.stage = "rejected"
@@ -313,7 +450,11 @@ class AutonomousResearchFlow(Flow[ResearchFlowState]):
         if self.state.hitl_decision == "approved" and self.state.stage == "researching":
             return "run_research"
         if self.state.stage == "self_correcting":
-            return "trigger_revision"
+            return (
+                "trigger_targeted_revision"
+                if self._supports_targeted_revision()
+                else "trigger_revision"
+            )
         if self.state.execution_mode == "supervised" and self.state.hitl_decision == "pending":
             self.state.hitl_gate = "plan_approval"
             return "pause_for_plan_approval"
@@ -336,21 +477,107 @@ class AutonomousResearchFlow(Flow[ResearchFlowState]):
         reconciliation, report = await self._executor.run_knowledge(self.state)
         if reconciliation is not None:
             self.state.knowledge_reconciliation = reconciliation
+        if self.state.draft_report is not None:
+            self.state.report_version += 1
         self.state.draft_report = report
 
-    @listen(run_knowledge_and_report)
+    @router(run_knowledge_and_report)
+    def route_after_knowledge(self) -> str:
+        return "recheck_qa"
+
+    @listen("trigger_targeted_revision")
+    async def run_targeted_revision(self) -> None:
+        """Execute Layer 07 targeted evidence/analysis & partial section regeneration."""
+        assert isinstance(self._executor, TargetedCrewExecutor)
+        assert self.state.draft_report is not None
+
+        self.state.stage = "self_correcting"
+        triage = triage_revision_issues(
+            scorecard=self.state.evaluation,
+            report=self.state.draft_report,
+            extra_issues=self.state.active_revision_issues,
+        )
+        self.state.locked_section_ids = triage.locked_section_ids
+        self._emit(
+            "targeted_revision_started",
+            locked_sections=triage.locked_section_ids,
+            failing_sections=triage.failing_section_ids,
+        )
+
+        newly_gathered: list[EvidenceItem] = []
+        for agent_role, role_issues in triage.evidence_issues_by_agent.items():
+            items = await self._executor.run_targeted_evidence(
+                self.state, agent_role, role_issues
+            )
+            newly_gathered.extend(items)
+        if newly_gathered:
+            self.state.evidence_bundle = merge_evidence_items(
+                self.state.evidence_bundle, newly_gathered
+            )
+
+        if triage.analysis_issues:
+            self.state.analysis_synthesis = await self._executor.run_targeted_analysis(
+                self.state, triage.analysis_issues
+            )
+
+        patch_pkg = await self._executor.run_partial_regeneration(self.state, triage)
+        self.state.draft_report = merge_partial_patches(
+            report=self.state.draft_report,
+            patches=patch_pkg.patches,
+            locked_section_ids=triage.locked_section_ids,
+            new_evidence_items=newly_gathered,
+            updated_executive_summary=patch_pkg.updated_executive_summary,
+        )
+        if patch_pkg.new_candidate_claims:
+            merged_claims = [
+                *self.state.draft_report.candidate_claims,
+                *patch_pkg.new_candidate_claims,
+            ]
+            self.state.draft_report = self.state.draft_report.model_copy(
+                update={"candidate_claims": merged_claims}
+            )
+        self.state.report_version += 1
+        self._emit(
+            "targeted_revision_completed",
+            report_version=self.state.report_version,
+            patched_sections=[p.section_id for p in patch_pkg.patches],
+        )
+
+    @router(run_targeted_revision)
+    def route_after_targeted_revision(self) -> str:
+        return "recheck_qa"
+
+    @listen("recheck_qa")
     async def run_quality_assurance(self) -> None:
         self.state.stage = "evaluating"
         self._emit("crew_started", crew="qa_crew")
-        fact_check, scorecard = await self._executor.run_qa(self.state)
+        fact_check, raw_scorecard = await self._executor.run_qa(self.state)
         if fact_check is not None:
             self.state.fact_check = fact_check
+
+        if self.state.draft_report is not None:
+            det_result = run_deterministic_qa_checks(
+                report=self.state.draft_report,
+                evidence_bundle=self.state.evidence_bundle,
+                plan=self.state.plan,
+            )
+            scorecard = enforce_scorecard_policy(
+                scorecard=raw_scorecard,
+                det_result=det_result,
+                settings=self._settings,
+                iteration_number=self.state.self_correction_iteration + 1,
+            )
+        else:
+            scorecard = raw_scorecard
+
         self.state.evaluation = scorecard
         self.state.score_history.append(scorecard.overall_score)
+        self.state.scorecard_history.append(scorecard)
         self._emit(
             "evaluation_completed",
             passed=scorecard.passed,
             overall_score=scorecard.overall_score,
+            iteration=scorecard.iteration_number,
         )
 
     @router(run_quality_assurance)
@@ -367,14 +594,26 @@ class AutonomousResearchFlow(Flow[ResearchFlowState]):
             self.state.escalation_reason = "max_self_correction_reached"
             self.state.hitl_gate = "report_approval"
             self.state.hitl_decision = "pending"
+            self._emit("escalation_triggered", reason=self.state.escalation_reason)
             return "pause_for_report_approval"
 
-        if _is_stagnated(self.state, scorecard):
+        if is_revision_stagnated(
+            score_history=self.state.score_history,
+            previous_issue_keys=self.state.previous_issue_keys,
+            latest=scorecard,
+        ):
             self.state.escalation_reason = "revision_stagnation"
             self.state.hitl_gate = "report_approval"
             self.state.hitl_decision = "pending"
+            self._emit("escalation_triggered", reason=self.state.escalation_reason)
             return "pause_for_report_approval"
 
+        triage = triage_revision_issues(
+            scorecard=scorecard,
+            report=self.state.draft_report,
+        )
+        self.state.locked_section_ids = triage.locked_section_ids
+        self.state.active_revision_issues = list(scorecard.issues)
         self.state.previous_issue_keys = [
             f"{issue.target_section_id}:{issue.issue_type}"
             for issue in scorecard.issues
@@ -382,8 +621,16 @@ class AutonomousResearchFlow(Flow[ResearchFlowState]):
         ]
         self.state.self_correction_iteration += 1
         self.state.stage = "self_correcting"
-        self._emit("self_correction_triggered", iteration=self.state.self_correction_iteration)
-        return "trigger_revision"
+        self._emit(
+            "self_correction_triggered",
+            iteration=self.state.self_correction_iteration,
+            locked_sections=triage.locked_section_ids,
+        )
+        return (
+            "trigger_targeted_revision"
+            if self._supports_targeted_revision()
+            else "trigger_revision"
+        )
 
     @listen(or_("pause_for_plan_approval", "pause_for_report_approval"))
     def pause_for_hitl(self) -> ResearchFlowState:

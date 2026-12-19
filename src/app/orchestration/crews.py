@@ -5,17 +5,21 @@ from collections.abc import Callable
 from typing import Any
 
 from crewai import Crew, Process, Task, TaskOutput
+from pydantic import BaseModel, Field
 
 from app.core.config import Settings
 from app.orchestration.agents import AgentSuite
 from app.orchestration.schemas import (
     AnalysisSynthesis,
+    CandidateKnowledgeClaim,
     ConsolidatedEvidenceBundle,
     DocumentAnalysisFindings,
     EvaluationScorecard,
+    EvidenceItem,
     ExternalEvidenceSet,
     FactCheckReport,
     KnowledgeReconciliationResult,
+    PartialSectionPatch,
     QuantitativeAnalysisReport,
     RAGRetrievalBundle,
     ResearchPlan,
@@ -70,10 +74,14 @@ def make_qa_consistency_guardrail(
             or scorecard.consistency_score < settings.eval_min_consistency_score
             or scorecard.overall_score < settings.eval_min_overall_score
         )
-        if scorecard.passed and (contradicted > 0 or unverified_critical > 0 or below_threshold):
+        if scorecard.passed and (
+            contradicted > settings.eval_max_contradicted_claims
+            or unverified_critical > settings.eval_max_unverified_critical
+            or below_threshold
+        ):
             return (
                 False,
-                "Cannot mark passed=True when contradicted > 0, unverified_critical > 0, "
+                "Cannot mark passed=True when contradicted/unverified_critical exceed limits "
                 "or any score is below configured quality thresholds.",
             )
         return (True, scorecard)
@@ -327,6 +335,119 @@ def build_qa_crew(
     return Crew(
         agents=[agents.fact_checker, agents.reviewer],
         tasks=[fact_check_task, review_task],
+        process=Process.sequential,
+        max_rpm=max_rpm,
+        step_callback=step_callback,
+        task_callback=task_callback,
+        verbose=verbose,
+    )
+
+
+class TargetedEvidenceOutput(BaseModel):
+    """Structured evidence output returned by a targeted specialist revision task."""
+
+    items: list[EvidenceItem] = Field(default_factory=list)
+
+
+class PartialRegenerationPackage(BaseModel):
+    """Partial section patches returned during targeted self-correction."""
+
+    patches: list[PartialSectionPatch] = Field(default_factory=list)
+    updated_executive_summary: str | None = None
+    new_candidate_claims: list[CandidateKnowledgeClaim] = Field(default_factory=list)
+
+
+def build_targeted_evidence_crew(
+    agents: AgentSuite,
+    *,
+    target_agent_role: str,
+    max_rpm: int = 20,
+    step_callback: Any = None,
+    task_callback: Any = None,
+    verbose: bool = False,
+) -> Crew:
+    """Build a single-agent crew for targeted follow-up evidence collection."""
+    role_map = {
+        "web_search_agent": agents.web_search,
+        "document_analysis_agent": agents.doc_analysis,
+        "rag_retrieval_agent": agents.rag_retrieval,
+    }
+    chosen_agent = role_map.get(target_agent_role, agents.rag_retrieval)
+    task = Task(
+        description=(
+            "Gather targeted evidence ONLY for these evaluation issues: {issues_json}\n"
+            "Use suggested queries: {suggested_queries}. "
+            "Existing attached documents: {attached_document_ids}. "
+            "Assign fresh unique [C-XXX] citation codes."
+        ),
+        expected_output="TargetedEvidenceOutput JSON with grounded EvidenceItem entries.",
+        agent=chosen_agent,
+        output_pydantic=TargetedEvidenceOutput,
+    )
+    return Crew(
+        agents=[chosen_agent],
+        tasks=[task],
+        process=Process.sequential,
+        max_rpm=max_rpm,
+        step_callback=step_callback,
+        task_callback=task_callback,
+        verbose=verbose,
+    )
+
+
+def build_targeted_analysis_crew(
+    agents: AgentSuite,
+    *,
+    max_rpm: int = 20,
+    step_callback: Any = None,
+    task_callback: Any = None,
+    verbose: bool = False,
+) -> Crew:
+    """Build targeted re-analysis crew over updated evidence and specific QA issues."""
+    task = Task(
+        description=(
+            "Re-analyze ONLY the flagged analytical/quantitative issues: {issues_json}\n"
+            "Evidence bundle: {evidence_json}."
+        ),
+        expected_output="Updated AnalysisSynthesis JSON resolving flagged discrepancies.",
+        agent=agents.technical_analyst,
+        output_pydantic=AnalysisSynthesis,
+    )
+    return Crew(
+        agents=[agents.technical_analyst, agents.data_analyst],
+        tasks=[task],
+        process=Process.sequential,
+        max_rpm=max_rpm,
+        step_callback=step_callback,
+        task_callback=task_callback,
+        verbose=verbose,
+    )
+
+
+def build_partial_regeneration_crew(
+    agents: AgentSuite,
+    *,
+    max_rpm: int = 20,
+    step_callback: Any = None,
+    task_callback: Any = None,
+    verbose: bool = False,
+) -> Crew:
+    """Build targeted regeneration crew producing PartialSectionPatch ONLY for failing sections."""
+    patch_task = Task(
+        description=(
+            "Regenerate ONLY the failing sections listed in {failing_sections_json} to resolve "
+            "these issues: {issues_json}\n"
+            "STRICT RULE: Do NOT modify locked sections ({locked_sections}). "
+            "Ground every claim with [C-XXX] tags from evidence: {evidence_json} and "
+            "analysis: {analysis_json}."
+        ),
+        expected_output="PartialRegenerationPackage containing PartialSectionPatch items.",
+        agent=agents.content_generator,
+        output_pydantic=PartialRegenerationPackage,
+    )
+    return Crew(
+        agents=[agents.content_generator],
+        tasks=[patch_task],
         process=Process.sequential,
         max_rpm=max_rpm,
         step_callback=step_callback,

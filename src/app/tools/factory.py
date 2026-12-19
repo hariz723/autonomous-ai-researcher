@@ -56,6 +56,10 @@ def build_layer05_callbacks(
             context=context,
             qdrant_client=qdrant_client,
             embedder=embedder,
+            chunks_collection=resolved.qdrant_chunks_collection,
+            knowledge_collection=resolved.qdrant_knowledge_collection,
+            settings=resolved,
+            session_factory=session_factory,
         )
         if qdrant_client is not None and embedder is not None
         else None
@@ -180,6 +184,10 @@ def build_layer05_in_process_tools(
             context=context,
             qdrant_client=qdrant_client,
             embedder=embedder,
+            chunks_collection=resolved.qdrant_chunks_collection,
+            knowledge_collection=resolved.qdrant_knowledge_collection,
+            settings=resolved,
+            session_factory=session_factory,
         ),
         "document_ingestion": DocumentIngestionTool(
             context=context,

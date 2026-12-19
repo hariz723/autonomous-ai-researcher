@@ -11,6 +11,7 @@ from app.core.exceptions import ConflictError
 from app.db.models.document import RequestDocument
 from app.db.models.research import (
     AgentExecution,
+    FlowCheckpoint,
     ResearchRequest,
     ResearchSession,
     RunEvent,
@@ -294,6 +295,106 @@ class ResearchRepository:
             select(RunEvent)
             .where(RunEvent.session_id == session_id, RunEvent.seq > after_seq)
             .order_by(RunEvent.seq.asc())
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+    async def update_session_progress(
+        self,
+        session_id: uuid.UUID,
+        *,
+        workspace_id: uuid.UUID,
+        status: str | None = None,
+        current_stage: str | None = None,
+        research_plan_json: dict[str, Any] | None = None,
+        self_correction_count: int | None = None,
+        human_revision_count: int | None = None,
+        error_summary: str | None = None,
+        started_at: datetime | None = None,
+        completed_at: datetime | None = None,
+        bump_version: bool = False,
+    ) -> ResearchSession | None:
+        row = await self.get_session(session_id, workspace_id=workspace_id)
+        if row is None:
+            return None
+        if status is not None:
+            row.status = status
+        if current_stage is not None:
+            row.current_stage = current_stage
+        if research_plan_json is not None:
+            row.research_plan_json = research_plan_json
+        if self_correction_count is not None:
+            row.self_correction_count = self_correction_count
+        if human_revision_count is not None:
+            row.human_revision_count = human_revision_count
+        if error_summary is not None:
+            row.error_summary = error_summary
+        if started_at is not None and row.started_at is None:
+            row.started_at = started_at
+        if completed_at is not None:
+            row.completed_at = completed_at
+        if bump_version:
+            row.version += 1
+        await self._session.flush()
+        return row
+
+    async def update_request_status(
+        self,
+        request_id: uuid.UUID,
+        *,
+        workspace_id: uuid.UUID,
+        status: str,
+    ) -> ResearchRequest | None:
+        req = await self.get_request(request_id, workspace_id=workspace_id)
+        if req is None:
+            return None
+        req.status = status
+        await self._session.flush()
+        return req
+
+    async def get_latest_checkpoint(self, session_id: uuid.UUID) -> FlowCheckpoint | None:
+        result = await self._session.execute(
+            select(FlowCheckpoint).where(FlowCheckpoint.session_id == session_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def save_checkpoint(
+        self,
+        session_id: uuid.UUID,
+        *,
+        method_name: str,
+        state_payload: dict[str, Any],
+        schema_version: int = 1,
+    ) -> FlowCheckpoint:
+        existing = await self.get_latest_checkpoint(session_id)
+        if existing is None:
+            existing = FlowCheckpoint(
+                session_id=session_id,
+                method_name=method_name,
+                schema_version=schema_version,
+                state_payload=state_payload,
+            )
+            self._session.add(existing)
+        else:
+            existing.method_name = method_name
+            existing.schema_version = schema_version
+            existing.state_payload = state_payload
+        await self._session.flush()
+        return existing
+
+    async def list_stale_awaiting_approval_sessions(
+        self,
+        *,
+        updated_before: datetime,
+        limit: int = 100,
+    ) -> list[ResearchSession]:
+        result = await self._session.execute(
+            select(ResearchSession)
+            .where(
+                ResearchSession.status == "awaiting_approval",
+                ResearchSession.updated_at <= updated_before,
+            )
+            .order_by(ResearchSession.updated_at.asc())
             .limit(limit)
         )
         return list(result.scalars().all())

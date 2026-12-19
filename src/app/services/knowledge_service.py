@@ -1,5 +1,6 @@
 """Governance service synchronizing verified long-term knowledge across PostgreSQL & Qdrant."""
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from typing import Protocol
@@ -28,20 +29,55 @@ class EmbeddingProvider(Protocol):
 
 
 class OllamaEmbeddingClient:
-    """Batched embedding client calling Ollama /api/embed."""
+    """Batched embedding client calling Ollama /api/embed with retries & dim verification."""
 
     def __init__(
         self,
         settings: Settings,
         *,
-        batch_size: int = 32,
-        timeout_seconds: float = 90.0,
+        batch_size: int | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
     ) -> None:
         self._base_url = settings.ollama_base_url.rstrip("/")
         self.model_name = settings.ollama_embedding_model
         self.dimensions = settings.ollama_embedding_dim
-        self._batch_size = batch_size
+        self._batch_size = batch_size if batch_size is not None else settings.embed_batch_size
         self._timeout = timeout_seconds
+        self._max_retries = max_retries
+
+    async def _post_embed_batch(
+        self, client: httpx.AsyncClient, batch: list[str]
+    ) -> list[list[float]]:
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                resp = await client.post(
+                    f"{self._base_url}/api/embed",
+                    json={"model": self.model_name, "input": batch},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                raw_vectors: list[list[float]] = data["embeddings"]
+                if len(raw_vectors) != len(batch):
+                    raise DependencyUnavailableError(
+                        "Ollama embedding response count mismatch."
+                    )
+                for vec in raw_vectors:
+                    if len(vec) != self.dimensions:
+                        raise DependencyUnavailableError(
+                            f"Embedding dim mismatch: expected {self.dimensions}, got {len(vec)}."
+                        )
+                return raw_vectors
+            except (httpx.HTTPError, KeyError, ValueError) as exc:
+                last_exc = exc
+                if attempt < self._max_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                raise DependencyUnavailableError(
+                    f"Ollama embedding request failed: {exc}"
+                ) from exc
+        raise DependencyUnavailableError(f"Ollama embedding request failed: {last_exc}")
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -50,24 +86,18 @@ class OllamaEmbeddingClient:
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             for idx in range(0, len(texts), self._batch_size):
                 batch = texts[idx : idx + self._batch_size]
-                try:
-                    resp = await client.post(
-                        f"{self._base_url}/api/embed",
-                        json={"model": self.model_name, "input": batch},
-                    )
-                    resp.raise_for_status()
-                except httpx.HTTPError as exc:
-                    raise DependencyUnavailableError(
-                        f"Ollama embedding request failed: {exc}"
-                    ) from exc
-                data = resp.json()
-                batch_vectors: list[list[float]] = data["embeddings"]
+                batch_vectors = await self._post_embed_batch(client, batch)
                 vectors.extend(batch_vectors)
         return vectors
 
     async def embed_query(self, text: str) -> list[float]:
         result = await self.embed_documents([text])
         return result[0]
+
+    async def verify_dimensions(self) -> int:
+        """Probe Ollama /api/embed and confirm vector length matches configured dimensions."""
+        probe = await self.embed_query("dimension check")
+        return len(probe)
 
 
 @dataclass(frozen=True)

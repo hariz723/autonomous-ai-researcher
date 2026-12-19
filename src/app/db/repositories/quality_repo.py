@@ -100,6 +100,20 @@ class QualityRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_latest_session_report(
+        self, session_id: uuid.UUID, *, workspace_id: uuid.UUID
+    ) -> ResearchReport | None:
+        result = await self._session.execute(
+            select(ResearchReport)
+            .where(
+                ResearchReport.session_id == session_id,
+                ResearchReport.workspace_id == workspace_id,
+            )
+            .order_by(ResearchReport.report_version.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def update_report_approval_optimistic(
         self,
         report_id: uuid.UUID,

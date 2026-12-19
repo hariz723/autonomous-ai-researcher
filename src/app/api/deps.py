@@ -20,8 +20,12 @@ from app.db.models.user import User, Workspace
 from app.db.repositories.user_repo import UserRepository
 from app.db.repositories.workspace_repo import WorkspaceRepository
 from app.db.session import DatabaseManager
-from app.memory.qdrant_collections import KnowledgeVectorStore
+from app.memory.qdrant_collections import DocumentChunkVectorStore, KnowledgeVectorStore
+from app.rag.rag_service import RAGService
+from app.rag.storage import StorageBackend, build_storage_backend
 from app.services.auth_service import AuthService
+from app.services.document_service import DocumentService
+from app.services.knowledge_service import OllamaEmbeddingClient
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -84,6 +88,56 @@ def get_knowledge_vector_store(
     return KnowledgeVectorStore(
         qdrant_client,
         collection_name=settings.qdrant_knowledge_collection,
+    )
+
+
+def get_document_chunk_store(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> DocumentChunkVectorStore:
+    """Return workspace-scoped Qdrant DocumentChunkVectorStore."""
+    qdrant_client: AsyncQdrantClient = request.app.state.qdrant
+    return DocumentChunkVectorStore(
+        qdrant_client,
+        collection_name=settings.qdrant_chunks_collection,
+    )
+
+
+def get_storage_backend(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> StorageBackend:
+    """Return configured StorageBackend."""
+    return build_storage_backend(settings)
+
+
+def get_document_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    storage: Annotated[StorageBackend, Depends(get_storage_backend)],
+    chunk_store: Annotated[DocumentChunkVectorStore, Depends(get_document_chunk_store)],
+    redis_coordinator: Annotated[RedisCoordinator, Depends(get_redis_coordinator)],
+) -> DocumentService:
+    """Provide DocumentService bound to request DB session, storage, Qdrant, and Redis."""
+    return DocumentService(
+        db_session=session,
+        settings=settings,
+        storage=storage,
+        chunk_store=chunk_store,
+        redis_coordinator=redis_coordinator,
+    )
+
+
+def get_rag_service(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    chunk_store: Annotated[DocumentChunkVectorStore, Depends(get_document_chunk_store)],
+    knowledge_store: Annotated[KnowledgeVectorStore, Depends(get_knowledge_vector_store)],
+) -> RAGService:
+    """Provide Layer 06 RAGService backed by Qdrant hybrid search and Ollama embeddings."""
+    return RAGService(
+        settings=settings,
+        chunk_store=chunk_store,
+        embedder=OllamaEmbeddingClient(settings),
+        knowledge_store=knowledge_store,
     )
 
 
