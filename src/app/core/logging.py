@@ -15,6 +15,7 @@ SENSITIVE_KEY_FRAGMENTS = (
     "token",
     "authorization",
     "api_key",
+    "api-key",
     "apikey",
     "credential",
 )

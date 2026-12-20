@@ -255,6 +255,7 @@ def main() -> None:
         choices=["stdio", "streamable-http"],
         default="streamable-http",
     )
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8102)
     args = parser.parse_args()
     settings = get_settings()
@@ -262,6 +263,7 @@ def main() -> None:
     if args.transport == "stdio":
         mcp.run(transport="stdio")
     else:
+        mcp.settings.host = args.host
         mcp.settings.port = args.port
         mcp.run(transport="streamable-http")
 

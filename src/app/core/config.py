@@ -167,6 +167,18 @@ class Settings(BaseSettings):
         return self
 
 
+def validate_deployment_secrets(settings: Settings) -> None:
+    """Enforce container-level non-default MCP and runtime secrets in production."""
+    if settings.env != "production":
+        return
+    mcp_tok = settings.mcp_internal_token.get_secret_value()
+    mcp_hmac = settings.mcp_doc_token_secret.get_secret_value()
+    if "change-in-production" in mcp_tok or "change-in-production" in mcp_hmac:
+        raise ValueError(
+            "MCP_INTERNAL_TOKEN and MCP_DOC_TOKEN_SECRET must be rotated in production."
+        )
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return cached application settings instance."""

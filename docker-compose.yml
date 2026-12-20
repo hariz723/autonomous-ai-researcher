@@ -1,3 +1,46 @@
+x-backend-env: &backend_env
+  ENV: ${ENV:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-researcher}:${POSTGRES_PASSWORD:-researcher_dev_password}@postgres:5432/${POSTGRES_DB:-researcher}
+  REDIS_URL: redis://redis:6379/0
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_CHUNKS_COLLECTION: ${QDRANT_CHUNKS_COLLECTION:-document_chunks}
+  QDRANT_KNOWLEDGE_COLLECTION: ${QDRANT_KNOWLEDGE_COLLECTION:-knowledge_entries}
+  ENSURE_QDRANT_ON_STARTUP: "true"
+  OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+  OLLAMA_DEFAULT_MODEL: ${OLLAMA_DEFAULT_MODEL:-qwen3.5:latest}
+  OLLAMA_FAST_MODEL: ${OLLAMA_FAST_MODEL:-qwen3.5:4b}
+  OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-nomic-embed-text}
+  OLLAMA_EMBEDDING_DIM: ${OLLAMA_EMBEDDING_DIM:-768}
+  OLLAMA_REQUIRED_FOR_READY: ${OLLAMA_REQUIRED_FOR_READY:-false}
+  LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+  ALLOW_CLOUD_LLM_WITH_PRIVATE_DOCS: ${ALLOW_CLOUD_LLM_WITH_PRIVATE_DOCS:-false}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  GROQ_DEFAULT_MODEL: ${GROQ_DEFAULT_MODEL:-llama-3.3-70b-versatile}
+  GROQ_FAST_MODEL: ${GROQ_FAST_MODEL:-llama-3.1-8b-instant}
+  AUTH_MODE: ${AUTH_MODE:-jwt}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-secret-key-change-before-production-32chars}
+  ALLOW_SELF_REGISTRATION: ${ALLOW_SELF_REGISTRATION:-true}
+  ALLOW_SELF_APPROVAL: ${ALLOW_SELF_APPROVAL:-true}
+  CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://localhost:5173"]}
+  LOCAL_STORAGE_DIR: /app/data/uploads
+  CREWAI_STORAGE_DIR: /app/data/crewai
+  MCP_INTERNAL_TOKEN: ${MCP_INTERNAL_TOKEN:-dev-mcp-internal-token-change-in-production}
+  MCP_DOC_TOKEN_SECRET: ${MCP_DOC_TOKEN_SECRET:-dev-mcp-doc-hmac-secret-change-in-production}
+  MCP_EXTERNAL_URL: http://research-external-mcp:8101/mcp
+  MCP_DOCUMENTS_URL: http://research-documents-mcp:8102/mcp
+  SEARXNG_URL: ${SEARXNG_URL:-}
+  TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+  SERPER_API_KEY: ${SERPER_API_KEY:-}
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+  LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+  LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+  LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+  REQUIRE_APPROVAL_FOR_EXPORT: ${REQUIRE_APPROVAL_FOR_EXPORT:-true}
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -53,10 +96,213 @@ services:
     networks:
       - research-net
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: researcher-migrate
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *backend_env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - research-net
+
+  research-external-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    container_name: researcher-external-mcp
+    restart: unless-stopped
+    command: ["python", "-m", "app.mcp_servers.external_server", "--host", "0.0.0.0", "--port", "8101"]
+    environment:
+      MCP_INTERNAL_TOKEN: ${MCP_INTERNAL_TOKEN:-dev-mcp-internal-token-change-in-production}
+      SEARXNG_URL: ${SEARXNG_URL:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      SERPER_API_KEY: ${SERPER_API_KEY:-}
+      WEB_FETCH_MAX_BYTES: ${WEB_FETCH_MAX_BYTES:-2097152}
+      WEB_FETCH_TIMEOUT_SECONDS: ${WEB_FETCH_TIMEOUT_SECONDS:-15.0}
+    expose:
+      - "8101"
+    networks:
+      - research-net
+
+  research-documents-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    container_name: researcher-documents-mcp
+    restart: unless-stopped
+    command: ["python", "-m", "app.mcp_servers.documents_server", "--host", "0.0.0.0", "--port", "8102"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-researcher}:${POSTGRES_PASSWORD:-researcher_dev_password}@postgres:5432/${POSTGRES_DB:-researcher}
+      MCP_INTERNAL_TOKEN: ${MCP_INTERNAL_TOKEN:-dev-mcp-internal-token-change-in-production}
+      MCP_DOC_TOKEN_SECRET: ${MCP_DOC_TOKEN_SECRET:-dev-mcp-doc-hmac-secret-change-in-production}
+      LOCAL_STORAGE_DIR: /app/data/uploads
+    volumes:
+      - uploads_data:/app/data/uploads:ro
+    expose:
+      - "8102"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - research-net
+
+  python-sandbox-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+    container_name: researcher-python-sandbox
+    restart: "no"
+    profiles: ["sandbox"]
+    network_mode: "none"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      PYTHON_SANDBOX_TIMEOUT_SECONDS: ${PYTHON_SANDBOX_TIMEOUT_SECONDS:-15}
+      PYTHON_SANDBOX_MEMORY_MB: ${PYTHON_SANDBOX_MEMORY_MB:-512}
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: researcher-api
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *backend_env
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads_data:/app/data/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+    networks:
+      - research-net
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: researcher-worker
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.main"]
+    environment:
+      <<: *backend_env
+    volumes:
+      - uploads_data:/app/data/uploads
+      - crewai_tmp:/app/data/crewai
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      research-external-mcp:
+        condition: service_started
+      research-documents-mcp:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.workers.main", "--healthcheck"]
+      interval: 20s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    networks:
+      - research-net
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: researcher-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - research-net
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: researcher-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - research-net
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: researcher-otel-collector
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./docker/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    networks:
+      - research-net
+
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: researcher-langfuse
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-researcher}:${POSTGRES_PASSWORD:-researcher_dev_password}@postgres:5432/${POSTGRES_DB:-researcher}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-dev-langfuse-nextauth-secret-change-me}
+      SALT: ${LANGFUSE_SALT:-dev-langfuse-salt-change-me}
+      NEXTAUTH_URL: http://localhost:3001
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - research-net
+
 volumes:
   pg_data:
   redis_data:
   qdrant_data:
+  uploads_data:
+  crewai_tmp:
+  ollama_data:
 
 networks:
   research-net:

@@ -1,0 +1,37 @@
+# Hardened minimal non-root sandbox image for python-sandbox-mcp (zero secrets, no network)
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/
+
+RUN groupadd --gid 10001 sandbox \
+    && useradd --uid 10001 --gid sandbox --shell /usr/sbin/nologin --create-home sandbox
+
+WORKDIR /app
+
+RUN uv pip install --system --no-cache \
+    "mcp>=1.0.0" \
+    "pydantic>=2.9.0,<3.0.0" \
+    "pydantic-settings>=2.6.0,<3.0.0" \
+    "numpy>=1.26.0" \
+    "pandas>=2.2.0" \
+    "scipy>=1.13.0"
+
+COPY src/app/__init__.py /app/src/app/__init__.py
+COPY src/app/core/__init__.py /app/src/app/core/__init__.py
+COPY src/app/core/config.py /app/src/app/core/config.py
+COPY src/app/core/exceptions.py /app/src/app/core/exceptions.py
+COPY src/app/tools/__init__.py /app/src/app/tools/__init__.py
+COPY src/app/tools/contracts.py /app/src/app/tools/contracts.py
+COPY src/app/tools/sanitizer.py /app/src/app/tools/sanitizer.py
+COPY src/app/mcp_servers/__init__.py /app/src/app/mcp_servers/__init__.py
+COPY src/app/mcp_servers/sandbox_server.py /app/src/app/mcp_servers/sandbox_server.py
+
+RUN chown -R sandbox:sandbox /app
+
+ENV PYTHONPATH="/app/src" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER sandbox
+
+CMD ["python", "-m", "app.mcp_servers.sandbox_server", "--transport", "stdio"]

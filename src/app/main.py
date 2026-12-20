@@ -12,7 +12,7 @@ from qdrant_client import AsyncQdrantClient
 from app.api.v1 import api_v1_router
 from app.cache.coordination import RedisCoordinator
 from app.cache.redis_client import RedisManager
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, validate_deployment_secrets
 from app.core.exceptions import _problem_response, register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.security import decode_access_token
@@ -33,6 +33,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        validate_deployment_secrets(resolved_settings)
         db_manager = DatabaseManager(resolved_settings)
         redis_manager = RedisManager(resolved_settings)
         qdrant_client = AsyncQdrantClient(

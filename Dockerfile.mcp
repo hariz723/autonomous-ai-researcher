@@ -1,0 +1,38 @@
+# Multi-stage non-root image for research-external-mcp and research-documents-mcp
+FROM python:3.12-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY src ./src
+RUN uv sync --frozen --no-dev --no-editable
+
+
+FROM python:3.12-slim AS runtime
+
+RUN groupadd --gid 10001 mcpgroup \
+    && useradd --uid 10001 --gid mcpgroup --shell /usr/sbin/nologin --create-home mcpuser
+
+WORKDIR /app
+
+COPY --from=builder --chown=mcpuser:mcpgroup /app/.venv /app/.venv
+COPY --from=builder --chown=mcpuser:mcpgroup /app/src /app/src
+
+RUN mkdir -p /app/data/uploads \
+    && chown -R mcpuser:mcpgroup /app/data
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/src" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER mcpuser
+EXPOSE 8101 8102
+
+CMD ["python", "-m", "app.mcp_servers.external_server", "--host", "0.0.0.0", "--port", "8101"]
